@@ -986,6 +986,87 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
     return ok;
 }
 
+enum class alloc_api { stats, null_stats, legacy };
+
+static test_result test_cpu_alloc_graph(alloc_api api) {
+    // With one buffer slot the graph allocator can reserve internally. Two CPU
+    // instances make growth go through the scheduler's reallocation path.
+    if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        return skip("no CPU backend");
+    }
+    ggml_backend_ptr cpu0(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    ggml_backend_ptr cpu1(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    if (!cpu0 || !cpu1) {
+        return fail("failed to create CPU backends");
+    }
+    constexpr size_t graph_size = 16;
+    auto sched = create_test_scheduler({cpu0.get(), cpu1.get()}, graph_size, false);
+    const ggml_init_params params = {
+        3 * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true
+    };
+
+    {
+        ggml_context_ptr ctx(ggml_init(params));
+        auto * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        ggml_build_forward_expand(graph, ggml_scale(ctx.get(), input, 2.0f));
+        if (!ggml_backend_sched_reserve(sched.get(), graph)) {
+            return fail("failed to reserve the small graph");
+        }
+    }
+    size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), cpu0.get());
+    if (bytes == 0) {
+        return fail("empty CPU buffer after reserve");
+    }
+
+    int callbacks = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(),
+        [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) {
+            ++*static_cast<int *>(data);
+        }, &callbacks);
+
+    for (bool reuse : { false, true }) {
+        ggml_backend_sched_reset(sched.get());
+        ggml_context_ptr ctx(ggml_init(params));
+        auto * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 256);
+        auto * output = ggml_scale(ctx.get(), ggml_scale(ctx.get(), input, 2.0f), 3.0f);
+        ggml_build_forward_expand(graph, output);
+
+        ggml_backend_sched_realloc_stats stats = { -2, -2, -2, true, reuse };
+        bool ok = api == alloc_api::legacy ? ggml_backend_sched_alloc_graph(sched.get(), graph) :
+            ggml_backend_sched_alloc_graph_with_stats(sched.get(), graph, api == alloc_api::stats ? &stats : nullptr);
+        if (!ok) {
+            return fail("failed to allocate the %s graph", reuse ? "repeat" : "larger");
+        }
+        const size_t now = ggml_backend_sched_get_buffer_size(sched.get(), cpu0.get());
+        if (callbacks != 1 || (reuse ? now != bytes : now <= bytes)) {
+            return fail("unexpected allocation: reuse=%d callbacks=%d bytes=%zu -> %zu", reuse, callbacks, bytes, now);
+        }
+        bytes = now;
+        if (api == alloc_api::stats) {
+            const bool times_ok = reuse ? (stats.sync_us == -1 && stats.reserve_us == -1 && stats.alloc_us == -1) :
+                                          (stats.sync_us >= 0 && stats.reserve_us >= 0 && stats.alloc_us >= 0);
+            if (!times_ok || stats.backend_ids_changed || stats.graph_size_changed != !reuse) {
+                return fail("reuse=%d sync=%" PRId64 " reserve=%" PRId64 " alloc=%" PRId64 " ids=%d size=%d",
+                    reuse, stats.sync_us, stats.reserve_us, stats.alloc_us, stats.backend_ids_changed, stats.graph_size_changed);
+            }
+        }
+
+        std::vector<float> values(256, reuse ? -2.0f : 3.0f);
+        const float expected = values.front() * 6.0f;
+        ggml_backend_tensor_set(input, values.data(), 0, ggml_nbytes(input));
+        if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+            return fail("CPU compute failed");
+        }
+        ggml_backend_tensor_get(output, values.data(), 0, ggml_nbytes(output));
+        if (!std::all_of(values.begin(), values.end(), [expected](float x) { return x == expected; })) {
+            return fail("wrong CPU result after allocation");
+        }
+    }
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1060,9 +1141,14 @@ int main(int argc, char ** argv) {
 
     std::vector<ggml_backend_ptr> backends;
 
-    // nothing to test with synchronous CPU backend only
+    for (auto api : { alloc_api::stats, alloc_api::null_stats, alloc_api::legacy }) {
+        case_begin("CPU alloc_graph (%s)", api == alloc_api::stats ? "stats" : api == alloc_api::null_stats ? "null stats" : "legacy");
+        case_end(test_cpu_alloc_graph(api));
+    }
+
+    // The remaining tests need a non-CPU backend.
     if (!initialize_backends(backends)) {
-        return 0;
+        return n_ok + n_skip == n_test ? 0 : 1;
     }
 
     // the tests only borrow the backends, the ownership stays with this vector

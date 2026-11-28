@@ -1167,6 +1167,30 @@ static void test_buft_get_alloc_size_n_does_not_allocate() {
     GGML_ASSERT(x[1]->data == nullptr);
 }
 
+static void test_sched_reserve_failure() {
+    auto [ctx, graph, ctx_ptr] = make_context();
+    auto * input = make_input_1d(ctx, 4);
+    auto * output = ggml_scale(ctx, input, 2.0f);
+    ggml_build_forward_expand(graph, output);
+
+    dummy_backend first = dummy_backend_init(SIZE_MAX);
+    dummy_backend second = dummy_backend_init(SIZE_MAX);
+    second.buffer_type.iface.alloc_buffer = [](ggml_backend_buffer_type_t, size_t) -> ggml_backend_buffer_t {
+        return nullptr;
+    };
+    ggml_backend_t backends[] = { &first.context->backend, &second.context->backend };
+    ggml_backend_buffer_type_t bufts[] = { &first.buffer_type, &second.buffer_type };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 8, false, false));
+    ggml_backend_sched_set_tensor_backend(sched.get(), input, backends[1]);
+    ggml_backend_sched_set_tensor_backend(sched.get(), output, backends[1]);
+
+    ggml_backend_sched_realloc_stats stats = { -2, -2, -2, false, false };
+    GGML_ASSERT(!ggml_backend_sched_alloc_graph_with_stats(sched.get(), graph, &stats));
+    GGML_ASSERT(stats.sync_us >= 0 && stats.reserve_us >= 0 && stats.alloc_us == -1);
+    GGML_ASSERT(stats.backend_ids_changed && stats.graph_size_changed);
+    GGML_ASSERT(input->data == nullptr);
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1188,6 +1212,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_sched_reserve_failure", test_sched_reserve_failure);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
