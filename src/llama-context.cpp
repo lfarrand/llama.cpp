@@ -403,6 +403,9 @@ llama_context::llama_context(
     cparams.training = false;
 
     {
+        const char * timing = getenv("LLAMA_SCHED_REALLOC_TIMING");
+        sched_realloc_timing = timing && strcmp(timing, "1") == 0;
+
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
 
@@ -1861,7 +1864,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        ggml_backend_sched_realloc_stats timing;
+        const bool allocated = ggml_backend_sched_alloc_graph_with_stats(sched.get(), gf, sched_realloc_timing ? &timing : nullptr);
+        if (sched_realloc_timing && timing.sync_us >= 0) {
+            LLAMA_LOG_INFO("sched_realloc_timing: pos_first=%d n_tokens=%u backend_changed=%d size_changed=%d "
+                           "sync_us=%" PRId64 " reserve_us=%" PRId64 " alloc_us=%" PRId64 " ok=%d\n",
+                           ubatch.pos && ubatch.n_tokens ? ubatch.pos[0] : -1, ubatch.n_tokens,
+                           timing.backend_ids_changed, timing.graph_size_changed,
+                           timing.sync_us, timing.reserve_us, timing.alloc_us, allocated);
+        }
+        if (!allocated) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;

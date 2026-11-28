@@ -2088,7 +2088,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
-static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched, ggml_backend_sched_realloc_stats * stats) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
@@ -2133,15 +2133,30 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+        const int64_t sync_start = stats ? ggml_time_us() : 0;
         for (int i = 0; i < sched->n_backends; i++) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        const int64_t reserve_start = stats ? ggml_time_us() : 0;
+        const bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        const int64_t reserve_end = stats ? ggml_time_us() : 0;
+        if (stats) {
+            stats->backend_ids_changed = backend_ids_changed;
+            stats->graph_size_changed  = graph_size_changed;
+            stats->sync_us             = reserve_start - sync_start;
+            stats->reserve_us          = reserve_end - reserve_start;
+        }
+        if (!reserved) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
-        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        const int64_t alloc_start = stats ? ggml_time_us() : 0;
+        const bool allocated = ggml_gallocr_alloc_graph(sched->galloc, &sched->graph);
+        if (stats) {
+            stats->alloc_us = ggml_time_us() - alloc_start;
+        }
+        if (!allocated) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
@@ -2527,6 +2542,14 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    return ggml_backend_sched_alloc_graph_with_stats(sched, graph, nullptr);
+}
+
+bool ggml_backend_sched_alloc_graph_with_stats(ggml_backend_sched_t sched, struct ggml_cgraph * graph,
+                                              ggml_backend_sched_realloc_stats * stats) {
+    if (stats) {
+        *stats = { -1, -1, -1, false, false };
+    }
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
@@ -2536,7 +2559,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     ggml_backend_sched_split_graph(sched, graph);
 
-    if (!ggml_backend_sched_alloc_splits(sched)) {
+    if (!ggml_backend_sched_alloc_splits(sched, stats)) {
         return false;
     }
 

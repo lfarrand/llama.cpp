@@ -377,6 +377,17 @@ extern "C" {
 
     // Allocate and compute graph on the backend scheduler
     GGML_API bool                 ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph); // returns success
+    // Host times on the reallocation path. An unreached phase has a duration of -1.
+    struct ggml_backend_sched_realloc_stats {
+        int64_t sync_us;
+        int64_t reserve_us;
+        int64_t alloc_us;
+        bool backend_ids_changed;
+        bool graph_size_changed;
+    };
+    GGML_API bool ggml_backend_sched_alloc_graph_with_stats(ggml_backend_sched_t sched, struct ggml_cgraph * graph,
+                                                            struct ggml_backend_sched_realloc_stats * stats);
+
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
